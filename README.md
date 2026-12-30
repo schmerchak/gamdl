@@ -246,6 +246,24 @@ gamdl database prune --dry-run
 
 `scan` discovers supported local files using their embedded catalog IDs. `prune` removes *database records* for missing files, not media files; it asks for confirmation unless `--yes` is supplied.
 
+### Remove Duplicate Songs (`dedupe`)
+
+Find songs you have more than once, in any tagged audio format, and move the extra copies to the Trash:
+
+```bash
+gamdl dedupe --dry-run
+gamdl dedupe
+gamdl dedupe --directory ~/Music --directory /Volumes/CDs
+```
+
+By default, it checks `output.directory` and every folder in `library.paths`. Each group lists the best-quality copy first, as the one to keep. You can accept all suggestions, review each group and choose another copy, or cancel.
+
+- Only copies from the **same album** are duplicates. A song on a single, an album and a compilation is kept in all three.
+- Explicit and clean versions, live versions, remasters and Dolby Atmos mixes are separate songs. When tags leave any doubt, files are left alone.
+- Files go to the system Trash and are never deleted permanently. If a drive has no Trash, its files stay where they are.
+- `.m3u8` playlists in those folders are changed to use the kept copy, and lyrics files move along with it.
+- Songs managed by Apple's Music app will appear as missing there after they are moved.
+
 ### Organize Existing Files (`organize`)
 
 Organize local media using its embedded tags and your configured filename templates:
@@ -295,6 +313,14 @@ Gamdl matches catalog IDs against the local SQLite index and embedded media tags
 Artist and search category lists also have a **Download selected** row to
 confirm previously marked items.
 
+### Fish Shell Completions (`completions fish`)
+
+```bash
+gamdl completions fish --install
+```
+
+This enables completion of commands, options and values in new fish sessions, and stays current when you update Gamdl. Without `--install`, the script is printed instead.
+
 <a name="configuration"></a>
 
 ## ⚙️ Configuration
@@ -310,11 +336,14 @@ macOS:   /Users/<username>/.gamdl/config.yml
 Gamdl creates a configuration file automatically on first use when needed. To find its location, create one manually, or inspect the effective settings, use:
 
 ```bash
+gamdl config edit
 gamdl config path
 gamdl config init
 gamdl config show
 gamdl config validate
 ```
+
+`gamdl config edit` opens a full-screen editor that explains and checks every setting. It changes only the settings you edit and keeps comments in the file. If the file contains an invalid value, the editor shows which one so you can correct it.
 
 CLI options override YAML values for the current command. You can specify another file with the top-level `--config PATH` option, or use `--no-config` to ignore your saved settings. Do not run `config init --force` unless you want to replace your existing file.
 
@@ -651,6 +680,29 @@ database:
 
 Set `save_metadata: true` (or `--save-metadata`) to also store resolved tags in separate `songs`, `music_videos`, and `uploaded_videos` tables. Metadata writes reuse tags already resolved during downloading and **do not** save artwork or lyrics in SQLite. `gamdl database scan` indexes existing local media, checks local M3U playlists and complete albums to reconstruct source membership, and fills any missing metadata from embedded tags when `save_metadata` is on; it never downloads media or contacts Apple Music.
 
+### Songs You Already Own
+
+#### Library Folders (`library.paths` / `--library-path`)
+
+Before downloading a song, Gamdl checks whether you already have it in `output.directory` or in any folder listed here, such as CD rips or purchases from other stores. FLAC, ALAC, AAC, MP3, Opus, Ogg Vorbis, WAV, AIFF and WMA files are recognized by their tags. Downloads never change files that came from elsewhere.
+
+```yaml
+library:
+  paths:
+    - /Volumes/Music/CDs
+  download_owned: false
+```
+
+A song you own is skipped, and the output shows the file that was found. The same rules as [`dedupe`](#remove-duplicate-songs-dedupe) apply, so uncertain matches are downloaded. Quality is not compared: an owned MP3 also counts. If a folder is unavailable, Gamdl says so and continues without it.
+
+Tags are cached in `library-cache.sqlite3` beside the media index, so only new and changed files are read again. The cache can be deleted at any time.
+
+`sync playlists` does not use this check, because it can only manage files with Apple Music IDs. It also cannot update a playlist that contains songs from other sources.
+
+#### Download Anyway (`library.download_owned` / `--no-skip-owned`)
+
+Use `--no-skip-owned` to download owned songs for one command, or set `library.download_owned: true`. `--overwrite` also turns the check off.
+
 ### Interface
 
 #### Progress Display (`ui.no_progress` / `--no-progress`)
@@ -662,6 +714,16 @@ Live progress is enabled by default (`ui.no_progress: false`). Set `ui.no_progre
 #### Error Tracebacks (`ui.no_tracebacks` / `--no-tracebacks`)
 
 For `rip`, `library`, `search`, and `sync playlists`, expected errors appear as short messages. Unexpected exceptions, including DRM license failures, print full tracebacks after the final results. Set `ui.no_tracebacks: true` or pass `--no-tracebacks` to hide them. Remove tokens, cookies and signed URLs before sharing tracebacks.
+
+#### Log File (`logging.level` / `--log-level`, `logging.path`)
+
+Gamdl records what it did and full details of every error in `logs/gamdl.log`, beside `config.yml`. The level can be `off`, `error`, `warning`, `info` (**default**) or `debug`; debug includes every Apple Music request. `--log-level` goes before the command: `gamdl --log-level debug rip URL`.
+
+Passwords, tokens, email addresses, the query part of URLs and the path of your home folder are removed before anything is written. The log does contain song titles and file names. Up to four files of 5 MB are kept, readable only by you.
+
+#### Automatic Retries
+
+If a track fails because of a network interruption, a rate limit or a temporary Apple server error, `rip`, `library`, `search` and `sync playlists` wait and try it again twice. Tracks you choose streams for interactively are not retried.
 
 <a name="tags-and-templates"></a>
 
@@ -880,7 +942,7 @@ If Apple reports an offline device limit (as in [#368](https://github.com/glomat
 
 **DRM initialization fails:** Verify that the relevant extra (`widevine` or `playready`) is installed, that a required device file is available, and that the stream supports the selected backend.
 
-**A download is skipped:** The default is `download.overwrite: false`. Use `--overwrite` if you intentionally want to replace the existing file.
+**A download is skipped:** If the output says it is already in your library, use `--no-skip-owned` to download it anyway. Otherwise, the default is `download.overwrite: false`. Use `--overwrite` if you intentionally want to replace the existing file.
 
 **The library has unexpected paths:** Check your filename templates and use `gamdl organize --dry-run` before applying changes.
 

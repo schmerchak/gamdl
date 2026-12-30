@@ -101,6 +101,22 @@ class RipOptions:
             help="Replace existing files instead of skipping them",
         ),
     ] = False
+    skip_owned: Annotated[
+        bool,
+        option(
+            "--skip-owned/--no-skip-owned",
+            help="Skip songs already in your library folders, from any source",
+        ),
+    ] = True
+    library_path: Annotated[
+        tuple[str, ...],
+        option(
+            "--library-path",
+            multiple=True,
+            type=str,
+            help="Extra music folder to check for owned songs (repeatable)",
+        ),
+    ] = ()
     segment_concurrency: Annotated[
         int,
         option(

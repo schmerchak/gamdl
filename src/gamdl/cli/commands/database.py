@@ -63,7 +63,8 @@ def _rows(db: MediaDatabase) -> list[dict]:
 
 
 def _existing(db: MediaDatabase) -> dict[Path, dict]:
-    return {db.decode_path(str(row["path"])): row for row in _rows(db)}
+    # Scans list files below the resolved root.
+    return {db.decode_path(str(row["path"])).resolve(): row for row in _rows(db)}
 
 
 @database_group.command("info")

@@ -158,6 +158,11 @@ class MediaDatabase:
             if root is not None
             else self.path.parent.resolve()
         )
+        # Callers use the path as configured, which may pass through a symlink
+        # (~/Music on another drive, or /var on macOS).
+        self._configured_root = (
+            Path(root).expanduser().absolute() if root is not None else self.path.parent
+        )
         self.save_metadata = save_metadata
         self.on_created = on_created
         self._initialized = False
@@ -165,6 +170,8 @@ class MediaDatabase:
 
     def encode_path(self, path: str | Path) -> str:
         candidate = Path(path).expanduser().absolute()
+        if candidate.is_relative_to(self._configured_root):
+            candidate = self.root / candidate.relative_to(self._configured_root)
         try:
             relative = candidate.relative_to(self.root)
         except ValueError:
@@ -188,7 +195,8 @@ class MediaDatabase:
         path = self.root / relative
         if not path.resolve().is_relative_to(self.root) or path.is_symlink():
             raise ValueError(f"Unsafe indexed media path: {value!r}")
-        return path
+        # Callers compare results with paths they built from the same setting.
+        return self._configured_root / relative
 
     @staticmethod
     def _connect(path: Path) -> sqlite3.Connection:
@@ -297,7 +305,7 @@ class MediaDatabase:
             except ValueError:
                 continue
             path = Path(str(record["path"]))
-            if not path.is_relative_to(requested_root):
+            if not path.resolve().is_relative_to(requested_root):
                 continue
             if extensions is not None and path.suffix.lower() not in extensions:
                 continue
@@ -328,7 +336,7 @@ class MediaDatabase:
         for row in rows:
             try:
                 record = self._file_record(row)
-                if Path(str(record["path"])).is_relative_to(requested_root):
+                if Path(str(record["path"])).resolve().is_relative_to(requested_root):
                     records.append(record)
             except ValueError:
                 continue
@@ -523,6 +531,17 @@ class MediaDatabase:
                 (row["file_id"], *(values[name] for name in columns)),
             )
             return db.total_changes != previous
+
+    def remove(self, path: Path) -> bool:
+        """Forget one file; returns whether it was indexed."""
+        if not self.path.is_file():
+            return False
+        relative = self.encode_path(path)
+        with closing(self._read()) as db, db:
+            return (
+                db.execute("DELETE FROM media_files WHERE path=?", (relative,)).rowcount
+                > 0
+            )
 
     def relocate(self, source: Path, destination: Path) -> bool:
         if not self.path.is_file():

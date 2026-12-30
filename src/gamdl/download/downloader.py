@@ -21,6 +21,9 @@ import httpx
 
 from gamdl.api import ItunesApi
 from gamdl.drm import Drm
+from gamdl.exceptions import GamdlError
+from gamdl.local_library import LocalLibrary, LocalTrack, TrackInfo
+from gamdl.logging import get_logger
 from gamdl.media import (
     AudioStream,
     CoverFormat,
@@ -59,6 +62,19 @@ from .playlist import PlaylistWriter
 from .publication import publish_bytes_result, publish_file
 from .tag_resolver import TagResolver
 from .tags import DEFAULT_DATE_TAG_TEMPLATE, Tags, format_date_tag
+
+
+logger = get_logger(__name__)
+
+# Mixes that cannot be told apart from ordinary stereo by looking at a file.
+_ALTERNATE_MIXES = frozenset(
+    {
+        SongCodec.AAC_BINAURAL,
+        SongCodec.AAC_DOWNMIX,
+        SongCodec.AAC_HE_BINAURAL,
+        SongCodec.AAC_HE_DOWNMIX,
+    }
+)
 
 
 class _SidecarError(Exception):
@@ -176,6 +192,7 @@ class Downloader:
         muxer: Muxer | None = None,
         database: MediaDatabase | None = None,
         path_formatter: PathFormatter | None = None,
+        local_library: LocalLibrary | None = None,
         concurrency: int = 8,
         temp_path: str | os.PathLike[str] | None = None,
     ) -> None:
@@ -190,6 +207,7 @@ class Downloader:
         self.muxer = muxer or Muxer()
         self.database = database
         self.path_formatter = path_formatter
+        self.local_library = local_library
         self.concurrency = concurrency
         self.temp_path = Path(temp_path).expanduser() if temp_path is not None else None
 
@@ -914,6 +932,29 @@ class Downloader:
                 raise _SidecarError("lyrics") from exc
         return cover_result, lyrics_result
 
+    async def _find_owned(
+        self,
+        media: Song,
+        codec: SongCodec | None,
+        codec_priority: Sequence[SongCodec | MusicVideoCodec] | None,
+    ) -> LocalTrack | None:
+        """Look for this track among the user's existing files, by its tags."""
+        if self.local_library is None:
+            return None
+        preferred = codec or (codec_priority[0] if codec_priority else SongCodec.AAC)
+        if preferred in _ALTERNATE_MIXES:
+            return None  # Files do not say which stereo mix they contain.
+        try:
+            metadata = await media.get_metadata()
+        except GamdlError:
+            return None  # The normal path reports this error with its context.
+        return await asyncio.to_thread(
+            self.local_library.find,
+            TrackInfo.from_catalog(
+                metadata, surround=preferred in {SongCodec.ATMOS, SongCodec.AC3}
+            ),
+        )
+
     async def _finalize(
         self,
         media: Song | MusicVideo | UploadedVideo,
@@ -931,6 +972,7 @@ class Downloader:
         playlist_index: int | None,
         prepared_cover: bytes | None = None,
         resolved_tags: Tags | None = None,
+        record: bool = True,
         event_callback: DownloadEventCallback | None = None,
     ) -> DownloadResult:
         """Retryable, idempotent post-publication operations.
@@ -964,7 +1006,7 @@ class Downloader:
                 result.path, exc.stage, result
             ) from exc.__cause__
 
-        if self.database is not None:
+        if self.database is not None and record:
             try:
                 with self._stage(
                     event_callback, media.id, DownloadStage.UPDATING_DATABASE
@@ -976,6 +1018,9 @@ class Downloader:
                     result, database=DatabaseResult(self.database.path, db_status)
                 )
             except Exception as exc:
+                logger.warning(
+                    "database_registration_failed", path=str(result.path), exc_info=True
+                )
                 warnings.warn(
                     f"Download completed but database registration failed: {exc}",
                     stacklevel=2,
@@ -1255,6 +1300,45 @@ class Downloader:
                         resolved_tags=None,
                         event_callback=event_callback,
                     )
+        if (
+            output is None
+            and overwrite == OverwritePolicy.SKIP
+            and isinstance(media, Song)
+            and (owned := await self._find_owned(media, codec, codec_priority))
+        ):
+            # A file Gamdl itself downloaded (then renamed, or never indexed)
+            # is finalized as usual. Leave other programs' files and folders
+            # alone, but still list them in a requested playlist.
+            ours = (
+                owned.info.title_id == str(media.id)
+                and self.path_formatter is not None
+                and owned.path.is_relative_to(self.path_formatter.output_dir.resolve())
+            )
+            return await self._finalize(
+                media,
+                DownloadResult(
+                    media.id,
+                    owned.path,
+                    MediaStatus.SKIPPED,
+                    0,
+                    None,
+                    already_owned=True,
+                ),
+                overwrite=overwrite,
+                save_cover=save_cover and ours,
+                cover_format=cover_format,
+                embedded_cover_size=embedded_cover_size,
+                file_cover_size=file_cover_size,
+                save_lyrics=save_lyrics and ours,
+                lyrics_file_format=lyrics_file_format,
+                playlist_path=Path(playlist_path)
+                if playlist_path is not None
+                else None,
+                playlist_tags=playlist_tags,
+                playlist_index=playlist_index,
+                record=ours,
+                event_callback=event_callback,
+            )
         generated_video_path: Path | None = None
         resolved_tags: Tags | None = None
         selected_song_stream: AudioStream | None = None

@@ -46,3 +46,5 @@ class DownloadResult:
     lyrics: FileResult | None = None
     playlist_file: PlaylistResult | None = None
     database: DatabaseResult | None = None
+    # Skipped because the user already has this track; ``path`` is that copy.
+    already_owned: bool = False

@@ -24,6 +24,7 @@ from rich.text import Text
 
 from gamdl.api import ItunesApi
 from gamdl.download import Downloader, MediaDatabase, PathFormatter, TagResolver
+from gamdl.logging import get_logger
 from gamdl.media import Media, MusicVideo, MusicVideoCodec, Song, SongCodec
 from gamdl.transport import RequestPacer
 
@@ -35,6 +36,7 @@ from ...errors import (
 )
 from ...output import console
 from ...progress import RipProgress
+from ...retry import download_with_retries
 from ...session import authenticate, create_drm
 from ...sync.playlists import (
     LocalMediaIndex,
@@ -52,6 +54,9 @@ from ...warnings import (
     warn_content_restrictions,
     warn_high_resolution_security,
 )
+
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -316,8 +321,11 @@ async def _download_missing(
                 )
                 try:
                     media = Media.from_metadata(track.resource, api=api)
-                    result = await downloader.download(
+                    result = await download_with_retries(
+                        downloader.download,
                         media,
+                        title=title,
+                        on_retry=progress.note,
                         **_download_options(settings, media),
                         event_callback=lambda event, number=occurrence, name=title: (
                             progress.event(number, name, event)
@@ -344,6 +352,12 @@ async def _download_missing(
                     )
                 except Exception as error:  # noqa: BLE001 - one failed track cannot stop others
                     failures[track.key] = _describe_error(error)
+                    logger.error(
+                        "item_failed",
+                        item=title,
+                        reason=failures[track.key],
+                        exc_info=error,
+                    )
                     progress.finish(occurrence, title, "failed", failures[track.key])
                     if _include_traceback(error, no_tracebacks=no_tracebacks):
                         diagnostics.append(
@@ -585,6 +599,11 @@ async def _run(
                     stats["failed"] += 1
                     report.status = "[red]Failed[/red]"
                     report.error = _describe_error(error)
+                    logger.error(
+                        "playlist_failed",
+                        path=str(plan.snapshot.path),
+                        exc_info=error,
+                    )
                     if _include_traceback(error, no_tracebacks=suppress_tracebacks):
                         diagnostics.append(
                             capture_failure_traceback(

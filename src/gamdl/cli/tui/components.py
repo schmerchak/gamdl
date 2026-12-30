@@ -10,6 +10,7 @@ class MenuChoice:
     title: str
     value: int
     detail: str = ""
+    hint: str = ""  # Shown at the bottom while the row is highlighted.
 
 
 def heading(title: str, subtitle: str | None = None) -> list[tuple[str, str]]:

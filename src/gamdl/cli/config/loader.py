@@ -22,12 +22,15 @@ from gamdl.media import (
 from gamdl.media.constants import ARTIST_AUTO_SELECT_NAMES, LIBRARY_AUTO_SELECT_NAMES
 from gamdl.media.cover import validate_cover_size
 
+from ..logs import LOG_LEVELS
 from ..options import TAG_NAMES
 from .models import (
     AppConfig,
     AuthConfig,
     DatabaseConfig,
     DownloadConfig,
+    LibraryConfig,
+    LoggingConfig,
     OutputConfig,
     SearchConfig,
     UiConfig,
@@ -80,6 +83,8 @@ def _validate(config: dict[str, Any]) -> AppConfig:
         "database": DatabaseConfig,
         "ui": UiConfig,
         "search": SearchConfig,
+        "library": LibraryConfig,
+        "logging": LoggingConfig,
     }
     for section, cls in groups.items():
         defaults = asdict(cls())
@@ -114,6 +119,7 @@ def _validate(config: dict[str, Any]) -> AppConfig:
                         not in {
                             "download.artist_auto_select",
                             "download.library_auto_select",
+                            "library.paths",
                             "output.exclude_tags",
                         }
                     )
@@ -127,6 +133,7 @@ def _validate(config: dict[str, Any]) -> AppConfig:
                         in {
                             "download.artist_auto_select",
                             "download.library_auto_select",
+                            "library.paths",
                             "output.exclude_tags",
                         }
                         else f"{path} must be a nonempty list of strings"
@@ -140,6 +147,10 @@ def _validate(config: dict[str, Any]) -> AppConfig:
     database = DatabaseConfig(**config["database"])
     ui = UiConfig(**config["ui"])
     search = SearchConfig(**config["search"])
+    library = LibraryConfig(**config["library"])
+    logging = LoggingConfig(**config["logging"])
+    if logging.level not in LOG_LEVELS:
+        raise ConfigError("logging.level must be one of " + ", ".join(LOG_LEVELS))
     if search.api not in {"apple-music", "itunes"}:
         raise ConfigError("search.api must be apple-music or itunes")
     if auth.drm_fallback not in {"auto", "widevine", "playready"}:
@@ -240,6 +251,8 @@ def _validate(config: dict[str, Any]) -> AppConfig:
         database=database,
         ui=ui,
         search=search,
+        library=library,
+        logging=logging,
     )
 
 
@@ -306,14 +319,18 @@ def _migrate_legacy_auth(values: dict[str, Any]) -> dict[str, Any]:
     return {**values, "auth": auth}
 
 
-def _persist(path: Path, normalized: dict[str, Any]) -> None:
-    """Back up the original and atomically write a validated normalized config."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _keep_first_backup(path: Path) -> None:
     backup = path.with_name(path.name + ".bak")
     if path.exists() and not backup.exists():
         shutil.copy2(path, backup)
     if backup.exists():
         backup.chmod(0o600)
+
+
+def _persist(path: Path, normalized: dict[str, Any]) -> None:
+    """Back up the original and atomically write a validated normalized config."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _keep_first_backup(path)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         import os
@@ -392,10 +409,40 @@ def load_config(path: Path | None) -> AppConfig:
     result = _validate(defaults)
     if normalized != original:
         try:
-            _persist(path, normalized)
-        except OSError as exc:
+            if not _add_missing(path, original, normalized):
+                _persist(path, normalized)
+        except (OSError, UnicodeError) as exc:
             raise ConfigError(f"Cannot update config: {exc}") from exc
     return result
+
+
+def _add_missing(
+    path: Path, original: dict[str, Any], normalized: dict[str, Any]
+) -> bool:
+    """Add new settings without disturbing the user's comments and layout.
+
+    Returns False when settings must also be removed or renamed, which needs a
+    complete rewrite.
+    """
+    from .editor import save_changes
+
+    added = {}
+    for section, values in normalized.items():
+        old = original.get(section, {} if isinstance(values, dict) else None)
+        if not isinstance(values, dict) or not isinstance(old, dict):
+            if old != values:
+                return False
+            continue
+        if any(key not in values or old[key] != values[key] for key in old):
+            return False
+        # Each one is inserted before the previous, so this keeps their order.
+        for key in reversed([key for key in values if key not in old]):
+            added[section, key] = values[key]
+    if not original.keys() <= normalized.keys():
+        return False
+    _keep_first_backup(path)
+    save_changes(path, added)
+    return True
 
 
 def click_default_map(config: AppConfig) -> dict[str, Any]:
@@ -458,4 +505,6 @@ def click_default_map(config: AppConfig) -> dict[str, Any]:
         "max_visible_tracks": ui.max_visible_tracks,
         "no_tracebacks": ui.no_tracebacks,
         "search_api": config.search.api,
+        "skip_owned": not config.library.download_owned,
+        "library_path": tuple(config.library.paths),
     }

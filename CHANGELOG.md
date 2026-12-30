@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **Skip songs you already own.** Downloads check your music folders, including
+  CD rips and purchases in other formats. Add folders with `library.paths`, or
+  use `--no-skip-owned` to download anyway.
+- **Remove duplicates** with `gamdl dedupe`. Review suggested copies and move the
+  extras to the Trash; playlists are updated to match.
+- **Edit settings in the terminal** with `gamdl config edit`.
+- **Complete commands in fish.** Run `gamdl completions fish --install`.
+- **Keep a private log** in `logs/gamdl.log`, with credentials removed.
+- Retry tracks after temporary network and server failures.
+- Explain full disks, missing drives and permission problems, and group repeated
+  errors.
+- Fix the media index ignoring files when the music folder is reached through a
+  symbolic link.
+- Keep comments in `config.yml` when an update adds settings.
+
 ## 5.0 — 2026-12-18
 
 - **Wrapper is no longer needed.** Gamdl now handles Apple Account sign-in and

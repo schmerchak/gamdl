@@ -6,6 +6,7 @@ import asyncio
 import unittest
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, patch
 
 import click
@@ -277,6 +278,61 @@ class CliRunnerTests(unittest.IsolatedAsyncioTestCase):
                         output.index("Exception tracebacks (1):"),
                     )
                     self.assertIn("signed URLs", output)
+
+    async def test_repeated_failures_are_grouped_and_owned_songs_explained(self):
+        from gamdl.cli.commands.runner import _Failure, _print_failures
+
+        buffer = StringIO()
+        console = Console(file=buffer, force_terminal=False, width=200)
+        _print_failures(
+            console,
+            [
+                _Failure(f"Song {i}", "Disk full", "OSError", True, None)
+                for i in range(5)
+            ]
+            + [_Failure("Other", "Not streamable", "X", True, None)],
+        )
+        output = buffer.getvalue()
+        self.assertEqual(output.count("Disk full"), 1)
+        self.assertIn("Disk full (5 items)", output)
+        self.assertIn("Song 4", output)
+        self.assertIn("Other: Not streamable", output)
+
+        buffer = StringIO()
+        song = Song.from_id("1", api=self.api)
+        song.get_metadata = AsyncMock(return_value={"attributes": {"name": "Mine"}})
+
+        class Resolver:
+            def __init__(self, api, **kwargs):
+                pass
+
+            async def from_url(self, url):
+                yield song
+
+        owned = DownloadResult(
+            "1", Path("/cds/03.flac"), MediaStatus.SKIPPED, 0, None, already_owned=True
+        )
+        with (
+            TemporaryDirectory() as root,
+            patch(
+                "gamdl.cli.commands.runner._authenticate",
+                new=AsyncMock(return_value=self.api),
+            ),
+            patch("gamdl.cli.commands.runner.create_drm", new=AsyncMock()),
+            patch("gamdl.cli.commands.runner.MediaResolver", Resolver),
+            patch("gamdl.cli.commands.runner.Downloader") as downloader,
+            patch(
+                "gamdl.cli.commands.runner.output_console",
+                return_value=Console(file=buffer, force_terminal=False, width=200),
+            ),
+        ):
+            downloader.return_value.download = AsyncMock(return_value=owned)
+            code = await run_rip(RipOptions(urls=("https://example",), output_dir=root))
+            library = downloader.call_args.kwargs["local_library"]
+            self.assertEqual(library.folders, [Path(root).resolve()])
+        self.assertEqual(code, 0)
+        self.assertIn("already in your library) → /cds/03.flac", buffer.getvalue())
+        self.assertIn("--no-skip-owned", buffer.getvalue())
 
     async def test_expected_codec_failures_do_not_print_tracebacks_by_default(self):
         buffer = StringIO()

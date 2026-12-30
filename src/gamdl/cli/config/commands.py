@@ -1,5 +1,6 @@
 """Explicit config lifecycle commands; ordinary downloads are read-only."""
 
+import asyncio
 from dataclasses import asdict
 from pathlib import Path
 
@@ -8,13 +9,13 @@ import yaml
 
 from gamdl import __version__
 
-from .loader import load_config
+from .loader import ConfigError, load_config
 from .models import AppConfig
 
 
 @click.group(name="config")
 def config_group() -> None:
-    """Initialize, inspect or validate Gamdl YAML settings."""
+    """Edit, initialize, inspect or validate Gamdl YAML settings."""
 
 
 @config_group.command("path")
@@ -49,6 +50,47 @@ def initialize(ctx: click.Context, force: bool) -> None:
     click.echo(f"Created config at {path.absolute()}")
 
 
+@config_group.command("edit")
+@click.pass_context
+def edit(ctx: click.Context) -> None:
+    """Change settings in a full-screen editor."""
+    from ..prompts import require_terminal
+    from ..tui.config_editor import ConfigEditor
+    from .editor import back_up
+
+    root = ctx.find_root().obj
+    path: Path = root["config_path"]
+    if root["no_config"]:
+        raise click.UsageError("'config edit' cannot be combined with --no-config")
+    require_terminal("The settings editor")
+    try:
+        editor = ConfigEditor(path)
+    except ConfigError as error:
+        click.echo(f"{error}: {path}", err=True)
+        click.confirm("Back it up and start from the default settings?", abort=True)
+        try:
+            click.echo(f"Saved the old file as {back_up(path)}")
+            path.write_text("", encoding="utf-8")
+            editor = ConfigEditor(path)
+        except (OSError, ConfigError) as failure:
+            raise click.ClickException(f"Cannot replace {path}: {failure}") from None
+    count = asyncio.run(editor.run())
+    click.echo(
+        f"Saved {count} setting{'' if count == 1 else 's'} to {path}"
+        if count
+        else "No settings changed."
+    )
+
+
+def _load(path: Path | None):
+    try:
+        return load_config(path)
+    except ConfigError as error:
+        raise click.ClickException(
+            f"{error}\nRun 'gamdl config edit' to fix {path}"
+        ) from None
+
+
 @config_group.command("validate")
 @click.pass_context
 def validate(ctx: click.Context) -> None:
@@ -60,7 +102,7 @@ def validate(ctx: click.Context) -> None:
         and not root["config_path"].is_file()
     ):
         raise click.ClickException("Specified YAML configuration does not exist")
-    config = load_config(None if root["no_config"] else root["config_path"])
+    config = _load(None if root["no_config"] else root["config_path"])
     if not root["no_config"] and not root["config_path"].is_file():
         click.echo(
             "No YAML config found; built-in defaults are valid (use 'gamdl config init')."
@@ -76,6 +118,6 @@ def validate(ctx: click.Context) -> None:
 def show(ctx: click.Context) -> None:
     """Show the effective YAML config (never includes authentication tokens)."""
     root = ctx.find_root().obj
-    config = load_config(None if root["no_config"] else root["config_path"])
+    config = _load(None if root["no_config"] else root["config_path"])
     shown = asdict(config)
     click.echo(yaml.safe_dump(shown, sort_keys=False, allow_unicode=True))

@@ -300,6 +300,14 @@ class RipProgress:
                 label += f" ({event.track})"
             self.progress.update(task, description=label)
 
+    def note(self, content: str) -> None:
+        """Print one line of history without disturbing prompts or progress."""
+        line = escape(_single_line(content))
+        if self._prompt_hidden:
+            self._pending_messages.append(line)
+        else:
+            self.console.print(line)
+
     def finish(
         self,
         occurrence: int,

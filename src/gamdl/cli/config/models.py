@@ -91,6 +91,18 @@ class SearchConfig:
 
 
 @dataclass(frozen=True)
+class LibraryConfig:
+    paths: list[str] = field(default_factory=list)
+    download_owned: bool = False
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    level: str = "info"
+    path: str | None = None
+
+
+@dataclass(frozen=True)
 class AppConfig:
     config_version: int = 1
     auth: AuthConfig = field(default_factory=AuthConfig)
@@ -99,3 +111,5 @@ class AppConfig:
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     ui: UiConfig = field(default_factory=UiConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
+    library: LibraryConfig = field(default_factory=LibraryConfig)
+    logging: LoggingConfig = field(default_factory=LoggingConfig)

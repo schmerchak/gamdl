@@ -12,6 +12,8 @@ from .config.commands import config_group
 from .config.loader import ConfigError, click_default_map, load_config
 from .config.models import AppConfig, config_path as default_config_path
 from .errors import CliCommand
+from .logs import LOG_LEVELS
+from .logs import configure as configure_logging
 
 
 @click.group(cls=CliCommand, context_settings={"auto_envvar_prefix": "GAMDL"})
@@ -24,8 +26,18 @@ from .errors import CliCommand
     help="YAML configuration path",
 )
 @click.option("--no-config", is_flag=True, help="Ignore YAML configuration")
+@click.option(
+    "--log-level",
+    type=click.Choice(LOG_LEVELS),
+    help="Detail in the log file for this command (default: logging.level)",
+)
 @click.pass_context
-def main(ctx: click.Context, config_file: Path | None, no_config: bool) -> None:
+def main(
+    ctx: click.Context,
+    config_file: Path | None,
+    no_config: bool,
+    log_level: str | None,
+) -> None:
     """Gamdl — download Apple Music with configurable codecs and progress."""
     path = (config_file or default_config_path()).expanduser()
     ctx.obj = {
@@ -33,6 +45,8 @@ def main(ctx: click.Context, config_file: Path | None, no_config: bool) -> None:
         "config_explicit": config_file is not None,
         "no_config": no_config,
     }
+    if ctx.invoked_subcommand == "completions":
+        return  # Must work, silently, even with a broken configuration.
     if (
         not no_config
         and not path.exists()
@@ -56,14 +70,27 @@ def main(ctx: click.Context, config_file: Path | None, no_config: bool) -> None:
     try:
         config = load_config(None if no_config else path)
     except ConfigError as exc:
-        raise click.ClickException(str(exc)) from None
+        # `config` commands must be able to locate, replace or repair the file.
+        if ctx.invoked_subcommand != "config":
+            raise click.ClickException(
+                f"{exc}\nRun 'gamdl config edit' to fix {path}"
+            ) from None
+        config = AppConfig()
+    configure_logging(
+        log_level or config.logging.level,
+        Path(config.logging.path).expanduser()
+        if config.logging.path
+        else path.parent / "logs" / "gamdl.log",
+    )
     ctx.obj["settings"] = config
     defaults = click_default_map(config)
     ctx.default_map = {"rip": defaults, "library": defaults, "search": defaults}
 
 
 from .commands.auth import auth
+from .commands.completions import completions_group
 from .commands.database import database_group
+from .commands.dedupe import dedupe
 from .commands.library import library
 from .commands.organize import organize
 from .commands.rip import rip
@@ -76,5 +103,7 @@ main.add_command(library)
 main.add_command(search)
 main.add_command(config_group)
 main.add_command(database_group)
+main.add_command(dedupe)
+main.add_command(completions_group)
 main.add_command(organize)
 main.add_command(sync)

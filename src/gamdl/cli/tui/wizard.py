@@ -118,7 +118,8 @@ class FullScreenWizard:
         self.footer_window = Window(
             FormattedTextControl(
                 lambda: footer(
-                    self.summary,
+                    (self.stage == "choice" and self.choices[self.cursor].hint)
+                    or self.summary,
                     (
                         "↑/↓ Navigate · Enter Select · Backspace/Esc Back · Ctrl+C Cancel"
                         if self.stage == "choice"
@@ -216,7 +217,12 @@ class FullScreenWizard:
         return result
 
     async def choose(
-        self, title: str, choices: list[MenuChoice], *, description: str = ""
+        self,
+        title: str,
+        choices: list[MenuChoice],
+        *,
+        description: str = "",
+        cursor: int = 0,
     ) -> int:
         if not choices:
             raise ValueError("Wizard choice list must not be empty")
@@ -224,7 +230,7 @@ class FullScreenWizard:
         self.title = title
         self.description = description
         self.choices = choices
-        self.cursor = 0
+        self.cursor = max(0, min(cursor, len(choices) - 1))
         self.app.layout.focus(self.body_window)
         return await self._step()
 

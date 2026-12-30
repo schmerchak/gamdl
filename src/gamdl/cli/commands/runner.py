@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import platform
 from collections import Counter
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING
 import click
 from rich.text import Text
 
+from gamdl import __version__
 from gamdl.api import ItunesApi
 from gamdl.cli.tui.search import select_search_results
 from gamdl.download import (
@@ -24,6 +26,8 @@ from gamdl.download import (
 )
 from gamdl.download.events import DownloadStage, EventState
 from gamdl.exceptions import GamdlError
+from gamdl.local_library import LocalLibrary
+from gamdl.logging import get_logger
 from gamdl.media import (
     MediaNotFoundError,
     MediaNotStreamableError,
@@ -55,7 +59,10 @@ from ..options import TAG_NAMES
 from ..output import console as output_console
 from ..output_setup import resolve_output_directory
 from ..progress import RipProgress
+from ..local_library import cache_path, scan_library
+from ..logs import active_log_path
 from ..prompts import interactive, select_media, select_stream
+from ..retry import download_with_retries
 from ..search import ITUNES_SEARCH_TYPES, create_search_caches
 from ..session import authenticate as _authenticate
 from ..session import create_drm
@@ -70,8 +77,15 @@ if TYPE_CHECKING:
     from ..options import RipOptions
 
 
+logger = get_logger(__name__)
+
+
 class _StopRip(Exception):
     """Signal that the failed track was already counted under --fail-fast."""
+
+
+# One outage can fail a whole album for the same reason; say it once.
+_GROUP_FAILURES_ABOVE = 3
 
 
 @dataclass(frozen=True)
@@ -88,9 +102,18 @@ def _print_failures(console, failures: list[_Failure]) -> None:
     if not failures:
         return
     console.print(f"[bold red]Errors ({len(failures)}):[/bold red]")
+    reasons: dict[str, list[str]] = {}
     for failure in failures:
         suffix = "" if failure.expected else f" ({failure.exception_type})"
-        console.print(Text(f"  ✗ {failure.label}: {failure.message}{suffix}"))
+        reasons.setdefault(failure.message + suffix, []).append(failure.label)
+    for reason, labels in reasons.items():
+        if len(labels) <= _GROUP_FAILURES_ABOVE:
+            for label in labels:
+                console.print(Text(f"  ✗ {label}: {reason}"))
+        else:
+            console.print(Text(f"  ✗ {reason} ({len(labels)} items):"))
+            for label in labels:
+                console.print(Text(f"      {label}"))
     print_failure_tracebacks(
         console,
         [
@@ -99,6 +122,8 @@ def _print_failures(console, failures: list[_Failure]) -> None:
             if failure.traceback is not None
         ],
     )
+    if path := active_log_path():
+        console.print(Text(f"Details: {path}", style="dim"))
 
 
 def _check_options(options: RipOptions) -> None:
@@ -221,6 +246,13 @@ async def run_rip(options: RipOptions) -> int:
             "Invalid --exclude-tags field (valid: " + ", ".join(TAG_NAMES) + ")"
         )
     console = output_console()
+    logger.info(
+        "run_started",
+        version=__version__,
+        python=platform.python_version(),
+        system=platform.platform(),
+        inputs=len(options.urls),
+    )
     counts: Counter[str] = Counter()
     found = 0
     pending: set[asyncio.Task] = set()
@@ -228,6 +260,7 @@ async def run_rip(options: RipOptions) -> int:
 
     def record_failure(label: str, error: Exception) -> None:
         message, expected = _short_error(error)
+        logger.error("item_failed", item=label, reason=message, exc_info=error)
         failures.append(
             _Failure(
                 label,
@@ -281,7 +314,18 @@ async def run_rip(options: RipOptions) -> int:
                 if options.use_album_date and not options.lyrics_only
                 else None
             )
+            local_library = None
+            if options.skip_owned and not options.overwrite and not options.lyrics_only:
+                local_library = LocalLibrary(
+                    (options.output_dir, *options.library_path),
+                    cache_path=cache_path(options.database_path),
+                )
+                # A folder that does not exist yet simply has no songs in it.
+                with suppress(OSError):
+                    formatter.output_dir.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(scan_library, local_library, console)
             downloader = Downloader(
+                local_library=local_library,
                 drm=drm,
                 itunes_api=album_itunes,
                 tag_resolver=TagResolver(
@@ -511,13 +555,41 @@ async def run_rip(options: RipOptions) -> int:
                         # Keep it through subsequent menus for this track;
                         # the stream-stage event releases it before transfer.
                         try:
-                            result = await downloader.download(media, **kwargs)
+                            if (
+                                options.ask_song_codec
+                                or options.ask_music_video_streams
+                                or options.ask_uploaded_video_quality
+                            ):
+                                # A retry would ask the same questions again.
+                                result = await downloader.download(media, **kwargs)
+                            else:
+                                result = await download_with_retries(
+                                    downloader.download,
+                                    media,
+                                    title=title,
+                                    on_retry=progress.note,
+                                    **kwargs,
+                                )
                         finally:
                             if lease is not None:
                                 lease.release()
                         counts[result.status.value] += 1
+                        owned = result.already_owned
+                        counts["owned"] += owned
+                        logger.info(
+                            "item_finished",
+                            item=title,
+                            media_id=str(media.id),
+                            status=result.status.value,
+                            already_owned=owned,
+                            path=str(result.path),
+                        )
                         progress.finish(
-                            occurrence, title, result.status.value, path=result.path
+                            occurrence,
+                            title,
+                            result.status.value,
+                            "already in your library" if owned else None,
+                            path=result.path,
                         )
                     except _StopRip:
                         # Another worker already recorded the fatal failure.
@@ -529,6 +601,12 @@ async def run_rip(options: RipOptions) -> int:
                         # Missing catalog playback rights are expected skips,
                         # not codec failures or retryable download errors.
                         counts["skipped"] += 1
+                        logger.info(
+                            "item_unavailable",
+                            item=title,
+                            media_id=str(media.id),
+                            reason=_short_error(error)[0],
+                        )
                         progress.finish(
                             occurrence, title, "skipped", _short_error(error)[0]
                         )
@@ -830,5 +908,11 @@ async def run_rip(options: RipOptions) -> int:
         f"{counts['failed']} failed, {counts['finalization_failed']} "
         f"finalization failures ({found} discovered)"
     )
+    logger.info("run_finished", discovered=found, **counts)
+    if counts["owned"]:
+        console.print(
+            f"{counts['owned']} of the skipped songs were already in your library. "
+            "Use --no-skip-owned to download them anyway."
+        )
     _print_failures(console, failures)
     return 1 if counts["failed"] or counts["finalization_failed"] else 0

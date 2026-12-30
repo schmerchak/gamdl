@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import sys
 import traceback
 from dataclasses import dataclass
 
@@ -22,6 +25,7 @@ from gamdl.drm import (
     DrmMetadataError,
 )
 from gamdl.exceptions import GamdlError
+from gamdl.logging import get_logger
 from gamdl.media.exceptions import (
     MediaNotFoundError,
     MediaNotStreamableError,
@@ -30,6 +34,11 @@ from gamdl.media.exceptions import (
     StreamNotAvailableError,
     UnsupportedMediaError,
 )
+
+from . import logs
+from .logs import redact
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -45,6 +54,40 @@ def capture_failure_traceback(label: str, error: Exception) -> FailureTraceback:
     return FailureTraceback(label, "".join(traceback.format_exception(error)))
 
 
+_STREAM_FAILURE = "Streaming request failed"
+
+
+def is_transient(error: BaseException) -> bool:
+    """Whether waiting and repeating the same request could succeed."""
+    if isinstance(error, DownloadFinalizationError):
+        return error.__cause__ is not None and is_transient(error.__cause__)
+    if isinstance(error, (GamdlTransportError, GamdlRateLimitError)):
+        return True
+    if isinstance(error, GamdlApiResponseError):
+        return error.status_code is not None and error.status_code >= 500
+    return isinstance(error, OSError) and str(error).startswith(_STREAM_FAILURE)
+
+
+def _file_error(error: OSError) -> tuple[str, bool]:
+    """Explain a local file failure, naming the file when Python knows it."""
+    if str(error).startswith("Streaming "):
+        return "The media server connection failed", True
+    where = f": {error.filename}" if error.filename else ""
+    if error.errno in {errno.ENOSPC, errno.EDQUOT}:
+        return f"The disk is full{where}", True
+    if error.errno == errno.EROFS:
+        return f"The disk is read-only{where}", True
+    if isinstance(error, PermissionError):
+        return f"No permission to write{where}", True
+    if isinstance(error, FileNotFoundError):
+        return f"File or folder not found (is its drive connected?){where}", True
+    if error.errno in {errno.EIO, errno.ENXIO, errno.ENODEV, errno.ESTALE}:
+        return f"The drive stopped responding{where}", True
+    if error.errno is None:
+        return "Unexpected download error", False
+    return f"File error: {error.strerror}{where}", False
+
+
 def print_failure_tracebacks(output, failures: list[FailureTraceback]) -> None:
     """Show diagnostics after all Rich progress displays have closed."""
     if not failures:
@@ -52,10 +95,10 @@ def print_failure_tracebacks(output, failures: list[FailureTraceback]) -> None:
     output.print(f"[bold red]Exception tracebacks ({len(failures)}):[/bold red]")
     for failure in failures:
         output.print(Text(f"  ✗ {failure.label}"))
-        output.print(Text(failure.traceback))
+        output.print(Text(redact(failure.traceback)))
     output.print(
-        "[yellow]Tracebacks may contain signed URLs, account details, or "
-        "credentials. Review before sharing.[/yellow]"
+        "[yellow]Known credentials and signed URLs were removed, but review "
+        "tracebacks before sharing.[/yellow]"
     )
 
 
@@ -142,6 +185,11 @@ def short_error(error: Exception) -> tuple[str, bool]:
             reason = "permission denied"
         elif isinstance(cause, FileNotFoundError):
             reason = "file or directory not found"
+        elif isinstance(cause, OSError) and cause.errno in {
+            errno.ENOSPC,
+            errno.EDQUOT,
+        }:
+            reason = "the disk is full"
         elif isinstance(cause, OSError):
             reason = "file I/O error"
         else:
@@ -164,6 +212,8 @@ def short_error(error: Exception) -> tuple[str, bool]:
         ), False
     if isinstance(error, click.ClickException):
         return error.format_message(), True
+    if isinstance(error, OSError):
+        return _file_error(error)
     return "Unexpected download error", False
 
 
@@ -174,7 +224,12 @@ class CliCommand(click.Group):
         standalone = kwargs.pop("standalone_mode", True)
         from .output import banner
 
-        banner()
+        arguments = args[0] if args else kwargs.get("args")
+        arguments = sys.argv[1:] if arguments is None else arguments
+        # Shells evaluate this output while the user is typing a command.
+        completing = "_GAMDL_COMPLETE" in os.environ or "completions" in arguments[:1]
+        if not completing:
+            banner()
         try:
             return super().main(*args, standalone_mode=False, **kwargs)
         except click.ClickException as exc:
@@ -189,6 +244,32 @@ class CliCommand(click.Group):
 
             error("Aborted")
             raise SystemExit(1) from None
+        except Exception as exc:
+            if not standalone:
+                raise
+            render_unexpected_error(exc)
+            raise SystemExit(1) from None
+        finally:
+            logs.shutdown()
+
+
+def render_unexpected_error(exc: Exception) -> None:
+    """Report a failure no command handled, without a raw traceback."""
+    from .output import error, info
+
+    logger.error("unhandled_error", exc_info=exc)
+    message, _ = short_error(exc)
+    if message == "Unexpected download error":
+        message = f"Unexpected error: {type(exc).__name__}: {redact(str(exc))}"
+    error(message)
+    if path := logs.active_log_path():
+        info(f"Details: {path}")
+    else:
+        # Logging is off or impossible: this is the only place to show it.
+        from .output import console
+
+        trace = "".join(traceback.format_exception(exc))
+        console(stderr=True).print(Text(redact(trace)))
 
 
 def render_click_error(exc: click.ClickException) -> None:
